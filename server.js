@@ -108,6 +108,8 @@ function extraerNumero(text, tipo) {
 }
 
 // --------- Coordenadas de firma (calibradas con PDFs reales; verificadas con las muestras del 16/10/2026) ---------
+// SPN: son el respaldo. La posición real se toma del rótulo "Firma:" de cada página (ver ubicarFirmasSpn),
+// porque el formulario de Claro no siempre lo deja a la misma altura.
 const SIG = {
   SDS: [{ page: 'last', x: 270, y: 548, w: 150 }],
   SPN: [
@@ -115,6 +117,42 @@ const SIG = {
     { page: 'last', x: 80, y: 230, w: 150 },
   ],
 };
+
+/**
+ * SPN: busca el rótulo "Firma:" en cada página y devuelve dónde estampar la firma para que
+ * quede apoyada sobre esa línea. La altura del rótulo cambia de un PDF a otro (27/11/2026:
+ * en la SPN 11854736PNA está a y≈92 en la página 1 y y≈73 en la 2, contra y≈190 / y≈240 de la
+ * muestra de calibración), así que no sirven coordenadas fijas.
+ * Devuelve [] si no encuentra ninguno (se usan entonces las coordenadas de SIG.SPN).
+ */
+const SPN_FIRMA_DX = 40;  // la línea de firma empieza unos 30 pt a la derecha del rótulo
+const SPN_FIRMA_DY = -10; // base de la imagen respecto de la línea de base del rótulo
+async function ubicarFirmasSpn(docBuf) {
+  const encontrados = [];
+  let n = 0;
+  try {
+    await pdfParse(docBuf, {
+      pagerender: (pageData) => {
+        const pagina = n++;
+        return pageData.getTextContent().then((tc) => {
+          for (const it of tc.items) {
+            if (/^Firma\s*:$/i.test((it.str || '').trim())) {
+              encontrados.push({ page: pagina, x: it.transform[4] + SPN_FIRMA_DX, y: it.transform[5] + SPN_FIRMA_DY, w: 150 });
+            }
+          }
+          return '';
+        });
+      },
+    });
+  } catch { return []; }
+  // uno por página (el de más abajo, que es el del pie)
+  const porPagina = new Map();
+  for (const e of encontrados) {
+    const previo = porPagina.get(e.page);
+    if (!previo || e.y < previo.y) porPagina.set(e.page, e);
+  }
+  return [...porPagina.values()].filter((e) => e.y > 0).sort((a, b) => a.page - b.page);
+}
 
 // =========================================================
 //  LECTURA DE DNI DESDE FOTOS (barcode PDF417 + OCR con voto)
@@ -329,7 +367,13 @@ app.post('/ensamblar', campos, async (req, res) => {
     // 1) estampar firma (uno o más lugares según el tipo de documento)
     const firmaPng = await pdfDoc.embedPng(firmaBuf);
     const ratio = firmaPng.height / firmaPng.width;
-    const stamps = SIG[tipo] || SIG.SDS;
+    let stamps = SIG[tipo] || SIG.SDS;
+    let firmaUbicada = 'fija';
+    if (tipo === 'SPN') {
+      const ubicadas = await ubicarFirmasSpn(docBuf);
+      if (ubicadas.length) { stamps = ubicadas; firmaUbicada = 'rotulo'; }
+    }
+    res.setHeader('x-firma-ubicada', firmaUbicada);
     for (const s of stamps) {
       const p = pages[s.page === 'last' ? pages.length - 1 : s.page];
       if (p) p.drawImage(firmaPng, { x: s.x, y: s.y, width: s.w, height: s.w * ratio });
